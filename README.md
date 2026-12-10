@@ -133,7 +133,11 @@ processor sends each row's payload unchanged:
   configuration or from an event implementing `outbox.ClientCoded`. Leave it
   empty to let the platform scope by the credential: an anchor writes
   platform-scoped events, a single-client credential writes under its client;
-  a code the credential cannot reach is refused (403, whole batch).
+  a code the credential cannot reach is refused (403, whole batch). A writer
+  configured with `_platform` (`outbox.PlatformClientCode`) leaves it out of
+  events and audit rows too (the framework's write-path contract, section 7,
+  2026-12-10): `_platform` is no client's identifier, and the platform
+  skipped or refused such rows.
 - An event without `source` gets the platform's default,
   `{application}:{subdomain}` of its type.
 
@@ -546,7 +550,8 @@ cannot verify: use it only for trusted in-process callers.
 
 A webhook delivery body is a JSON envelope (`id`, `type`, `attemptNumber`,
 optional `time`, `source`, `subject`, `correlationId`, `messageGroup`,
-`clientId`, `clientCode`, `dataContentType`, and the event payload in `data`).
+`clientId`, `clientCode`, `dataContentType`, `contextData`, and the event
+payload in `data`).
 Verify the signature over the raw body, then parse the same bytes:
 
 ```go
@@ -562,7 +567,15 @@ if err != nil {
 	return
 }
 // d.ID is the idempotency key: identical on every retry. d.AttemptNumber >= 1.
+legacyID, ok := d.ContextValue("sourceEventId") // the event's context data
 ```
+
+`d.ContextData` is the event's context data, the `{key, value}` entries its
+producer attached (for a dispatch job created directly, the job's metadata), in
+the order sent; a key may repeat and `ContextValue` returns the first. It is
+empty when there is none, and from a platform older than 2026-12-10. A
+`contextData` that is not a list of objects with string `key` and `value` is a
+`DeliveryInvalidField` error.
 
 Absent and `null` optional members both read as the zero value; unknown
 members are ignored. `data` is a JSON string when the stored payload was not
@@ -619,7 +632,43 @@ this tree through `replace ... => ./pkg/fcsdk`. The SDK imports nothing from
 the platform. Wire references: `docs/wire-contract.md`, the OpenAPI lock
 `api/openapi.lock.json`.
 
-## Unreleased
+## v0.13.0
+
+- **Subscription and connection states** (ACTIVE, PAUSED, DISABLED).
+  `Subscriptions.Pause` now **holds**: jobs are still made for the
+  subscription's events and wait, pending, until `Resume` (before, pause made
+  no jobs). New `Subscriptions.Disable` turns a subscription off (no jobs are
+  made; replay stays available after `Enable`) and `Subscriptions.Enable`
+  turns it back on. New `Connections.Disable` (its subscriptions make no jobs;
+  a new dispatch job naming it is refused with 409 `CONNECTION_DISABLED`) and
+  `Connections.Enable`, both returning `*ConnectionResponse` like
+  `Connections.Pause/Activate`. `Resume` refuses a DISABLED subscription
+  (`SUBSCRIPTION_DISABLED`) and `Enable` a PAUSED one (`SUBSCRIPTION_PAUSED`);
+  `Connections.Activate` and `Enable` likewise (`CONNECTION_DISABLED`,
+  `CONNECTION_PAUSED`). `UpdateConnectionRequest.Status` accepts `DISABLED`.
+  Needs a platform with these routes.
+- **Delivery context data.** `webhook.Delivery` gains `ContextData`
+  (`[]ContextEntry`, the envelope's `contextData`: the event's context data, or
+  a directly created dispatch job's metadata, in the order sent; empty when
+  absent, as from a platform older than 2026-12-10) and `ContextValue(key)`,
+  the first entry's value. A malformed `contextData` is a
+  `DeliveryInvalidField` error.
+- **`_platform` names no client** (behaviour change; the framework's write-path
+  contract, section 7, 2026-12-10). A writer configured with
+  `outbox.PlatformClientCode`, or an event whose `ClientCode()` is `_platform`,
+  now leaves `clientCode` out of event and audit payloads, as dispatch jobs and
+  pushes already did; the platform skipped or refused such rows. The outbox
+  conformance vectors are the framework's again.
+- **Synthetic users.** `CreateUserRequest` gains `Synthetic` and
+  `GeneratePassword`; `PrincipalResponse` gains `Synthetic` and
+  `GeneratedPassword` (set only on a create that asked for one; shown once,
+  never log it); `PrincipalFilters` gains `Synthetic` (`"true"` or `"false"`).
+  `ResetPasswordRequest` gains `GeneratePassword` and sends `NewPassword` only
+  when set; the new `Principals().ResetPasswordWithResponse` returns the
+  answer with its generated password (`ResetPassword` is unchanged). Needs a
+  platform with synthetic users.
+
+## v0.9.0
 
 - **Usage records** (`docs/metering-spec.md`): `outbox.TypeUsage`, `outbox.Usage`
   (`NewUsage`, `WithID`, `WithClientCode`, `WithCorrelationID`, `WithReference`,
